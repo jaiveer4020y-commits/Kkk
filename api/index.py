@@ -6,105 +6,102 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from urllib.parse import quote, urlparse, parse_qs, urljoin
 
-class MasterExtractor:
+class MasterHandler:
     def __init__(self):
         self.session = requests.Session()
-        # Set a common browser User-Agent to prevent blocking
         self.session.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         })
-        # Hardcoded Keys for the decryption logic provided
         self.key = bytes.fromhex("6b69656d7469656e6d75613931316361")
         self.iv = bytes.fromhex("313233343536373839306f6975797472")
         self.origin = "https://watchout.rpmvid.com"
 
-    def get_stream(self, title):
-        """Finds the video ID and decrypts the final M3U8 source link."""
+    def get_source_from_title(self, title):
         try:
-            # 1. Search for Title via Worker
+            # Step 1: Search worker for Video ID
             search_url = f"https://hlsworker.watchoutofficial2006.workers.dev/?title={quote(title)}"
             res = self.session.get(search_url, timeout=10).json()
-            
-            # Defensive check to prevent crash if no results
             if not res.get('result') or not res['result'].get('files'):
                 return None
-            
             video_id = res['result']['files'][0]['file_code']
 
-            # 2. Get Encrypted Data from API
+            # Step 2: Get Encrypted API Response
             api_url = f"{self.origin}/api/v1/video?id={video_id}"
             enc_data = self.session.get(api_url, headers={"Referer": self.origin}).text
             
-            # 3. Decrypt AES-CBC
+            # Step 3: Decrypt AES
             cipher = AES.new(self.key, AES.MODE_CBC, self.iv)
             decrypted = unpad(cipher.decrypt(bytes.fromhex(enc_data)), AES.block_size)
             return json.loads(decrypted).get('source')
         except Exception:
             return None
 
-master = MasterExtractor()
+master_logic = MasterHandler()
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        # Parse the incoming request
         url_parts = urlparse(self.path)
-        qs = parse_qs(url_parts.query)
+        params = parse_qs(url_parts.query)
         
-        # Route logic: title for initial search, url for the recursive segment proxy
-        title = qs.get('title', [None])[0]
-        proxy_url = qs.get('url', [None])[0]
+        title = params.get('title', [None])[0]
+        proxy_url = params.get('url', [None])[0]
 
         try:
-            # Determine if we are starting a search or fetching a proxied URL
-            target = master.get_stream(title) if title else proxy_url
-            
-            if not target:
-                self.send_response(404)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Video search failed or URL missing"}).encode())
+            # MODE A: If 'title' is provided, we search and get the master M3U8
+            if title:
+                target_url = master_logic.get_source_from_title(title)
+            # MODE B: If 'url' is provided, we are proxying a segment or sub-playlist
+            elif proxy_url:
+                target_url = proxy_url
+            else:
+                self.send_error_res("Missing ?title= or ?url= parameter")
                 return
 
-            # Request the file with the bypass headers required by the source
-            resp = master.session.get(target, headers={"Referer": master.origin}, stream=True, timeout=20)
-            c_type = resp.headers.get('Content-Type', '')
+            if not target_url:
+                self.send_error_res("Could not find or decrypt the video source.")
+                return
 
-            # IF PLAYLIST: Rewrite all internal links to come back through THIS script
-            if "mpegurl" in c_type.lower() or target.endswith(".m3u8"):
-                text = resp.text
-                base = target.rsplit('/', 1)[0] + '/'
-                host = self.headers.get('Host')
-                # Route back to /api/play as defined in your vercel.json
-                proxy_path = f"https://{host}/api/play?url="
+            # Fetch the actual content from the remote server
+            resp = master_logic.session.get(target_url, headers={"Referer": master_logic.origin}, stream=True, timeout=15)
+            content_type = resp.headers.get('Content-Type', '')
 
-                def fix_url(match):
-                    u = match.group(1)
-                    # Convert relative paths to absolute before proxying
-                    full = u if u.startswith('http') else urljoin(base, u)
-                    return f"{proxy_path}{quote(full)}"
+            # If it's a playlist (M3U8), we must rewrite all links to point back to our proxy
+            if "mpegurl" in content_type.lower() or target_url.endswith(".m3u8"):
+                m3u8_text = resp.text
+                base_dir = target_url.rsplit('/', 1)[0] + '/'
+                current_host = self.headers.get('Host', '')
+                # Ensure the proxy links point back to this SAME script
+                proxy_prefix = f"https://{current_host}/api/play?url="
 
-                # Rewrite segment lines (not starting with #)
-                text = re.sub(r'^(?!#)(.+)$', fix_url, text, flags=re.MULTILINE)
-                # Rewrite URI references (Keys, Maps, etc.)
-                text = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{fix_url(m)}"', text)
+                def rewrite_line(match):
+                    found_url = match.group(1)
+                    full_link = found_url if found_url.startswith('http') else urljoin(base_dir, found_url)
+                    return f"{proxy_prefix}{quote(full_link)}"
+
+                # Rewrite video segments and encryption keys
+                m3u8_text = re.sub(r'^(?!#)(.+)$', rewrite_line, m3u8_text, flags=re.MULTILINE)
+                m3u8_text = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{rewrite_line(m)}"', m3u8_text)
 
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.apple.mpegurl')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
-                self.wfile.write(text.encode())
-            
-            # IF BINARY (TS/MP4/M4S): Stream raw video data directly
+                self.wfile.write(m3u8_text.encode('utf-8'))
+
+            # If it's a video segment (TS/MP4), stream the raw bytes
             else:
                 self.send_response(200)
-                self.send_header('Content-Type', c_type)
+                self.send_header('Content-Type', content_type)
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
-                # Use raw content to preserve binary integrity
                 self.wfile.write(resp.content)
 
         except Exception as e:
-            # Catch runtime errors to prevent the 500 Serverless crash screen
-            self.send_response(500)
-            self.send_header('Content-Type', 'text/plain')
-            self.end_headers()
-            self.wfile.write(f"Internal Master Error: {str(e)}".encode())
+            self.send_error_res(f"Runtime Error: {str(e)}")
+
+    def send_error_res(self, message):
+        self.send_response(400)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({"error": message}).encode('utf-8'))
